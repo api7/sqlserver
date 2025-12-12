@@ -195,7 +195,7 @@ func MergeCreate(db *gorm.DB, onConflict clause.OnConflict, values clause.Values
 	}
 	where.Build(db.Statement)
 
-	if len(onConflict.DoUpdates) > 0 || onConflict.UpdateAll {
+	if !onConflict.DoNothing && (len(onConflict.DoUpdates) > 0 || onConflict.UpdateAll) {
 		db.Statement.WriteString(" WHEN MATCHED THEN UPDATE SET ")
 		if onConflict.UpdateAll {
 			conflictColumnMap := make(map[string]bool)
