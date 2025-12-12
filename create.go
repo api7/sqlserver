@@ -28,7 +28,19 @@ func Create(db *gorm.DB) {
 		)
 
 		if hasConflict {
-			if len(db.Statement.Schema.PrimaryFields) > 0 {
+			if len(onConflict.Columns) > 0 {
+				columnsMap := map[string]bool{}
+				for _, column := range values.Columns {
+					columnsMap[column.Name] = true
+				}
+
+				for _, conflictColumn := range onConflict.Columns {
+					if _, ok := columnsMap[conflictColumn.Name]; !ok {
+						hasConflict = false
+						break
+					}
+				}
+			} else if len(db.Statement.Schema.PrimaryFields) > 0 {
 				columnsMap := map[string]bool{}
 				for _, column := range values.Columns {
 					columnsMap[column.Name] = true
@@ -37,6 +49,7 @@ func Create(db *gorm.DB) {
 				for _, field := range db.Statement.Schema.PrimaryFields {
 					if _, ok := columnsMap[field.DBName]; !ok {
 						hasConflict = false
+						break
 					}
 				}
 			} else {
@@ -165,17 +178,46 @@ func MergeCreate(db *gorm.DB, onConflict clause.OnConflict, values clause.Values
 	db.Statement.WriteString(") ON ")
 
 	var where clause.Where
-	for _, field := range db.Statement.Schema.PrimaryFields {
-		where.Exprs = append(where.Exprs, clause.Eq{
-			Column: clause.Column{Table: db.Statement.Table, Name: field.DBName},
-			Value:  clause.Column{Table: "excluded", Name: field.DBName},
-		})
+	if len(onConflict.Columns) > 0 {
+		for _, conflictColumn := range onConflict.Columns {
+			where.Exprs = append(where.Exprs, clause.Eq{
+				Column: clause.Column{Table: db.Statement.Table, Name: conflictColumn.Name},
+				Value:  clause.Column{Table: "excluded", Name: conflictColumn.Name},
+			})
+		}
+	} else if len(db.Statement.Schema.PrimaryFields) > 0 {
+		for _, field := range db.Statement.Schema.PrimaryFields {
+			where.Exprs = append(where.Exprs, clause.Eq{
+				Column: clause.Column{Table: db.Statement.Table, Name: field.DBName},
+				Value:  clause.Column{Table: "excluded", Name: field.DBName},
+			})
+		}
 	}
 	where.Build(db.Statement)
 
-	if len(onConflict.DoUpdates) > 0 {
+	if len(onConflict.DoUpdates) > 0 || onConflict.UpdateAll {
 		db.Statement.WriteString(" WHEN MATCHED THEN UPDATE SET ")
-		onConflict.DoUpdates.Build(db.Statement)
+		if onConflict.UpdateAll {
+			conflictColumnMap := make(map[string]bool)
+			for _, conflictColumn := range onConflict.Columns {
+				conflictColumnMap[conflictColumn.Name] = true
+			}
+
+			first := true
+			for _, column := range values.Columns {
+				if !conflictColumnMap[column.Name] {
+					if !first {
+						db.Statement.WriteString(", ")
+					}
+					first = false
+					db.Statement.WriteQuoted(column.Name)
+					db.Statement.WriteString(" = excluded.")
+					db.Statement.WriteQuoted(column.Name)
+				}
+			}
+		} else {
+			onConflict.DoUpdates.Build(db.Statement)
+		}
 	}
 
 	db.Statement.WriteString(" WHEN NOT MATCHED THEN INSERT (")
