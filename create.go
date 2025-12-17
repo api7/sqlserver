@@ -203,17 +203,35 @@ func MergeCreate(db *gorm.DB, onConflict clause.OnConflict, values clause.Values
 				conflictColumnMap[conflictColumn.Name] = true
 			}
 
+			// Get select and omit columns with requireUpdate=true to respect field.Updatable
+			selectColumns, restricted := db.Statement.SelectAndOmitColumns(true, true)
+
 			first := true
 			for _, column := range values.Columns {
-				if !conflictColumnMap[column.Name] {
-					if !first {
-						db.Statement.WriteString(", ")
-					}
-					first = false
-					db.Statement.WriteQuoted(column.Name)
-					db.Statement.WriteString(" = excluded.")
-					db.Statement.WriteQuoted(column.Name)
+				if conflictColumnMap[column.Name] {
+					continue
 				}
+
+				// Check if the field should be updated based on SelectAndOmitColumns result
+				if v, ok := selectColumns[column.Name]; (ok && !v) || (restricted && !ok) {
+					continue
+				}
+
+				// Get the field to check additional properties
+				if field := db.Statement.Schema.LookUpField(column.Name); field != nil {
+					// Skip primary keys, autoCreateTime fields
+					if field.PrimaryKey || field.AutoCreateTime > 0 {
+						continue
+					}
+				}
+
+				if !first {
+					db.Statement.WriteString(", ")
+				}
+				first = false
+				db.Statement.WriteQuoted(column.Name)
+				db.Statement.WriteString(" = excluded.")
+				db.Statement.WriteQuoted(column.Name)
 			}
 		} else {
 			onConflict.DoUpdates.Build(db.Statement)
