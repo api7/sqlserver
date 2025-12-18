@@ -6,6 +6,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/callbacks"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
 
 func Create(db *gorm.DB) {
@@ -28,7 +29,19 @@ func Create(db *gorm.DB) {
 		)
 
 		if hasConflict {
-			if len(db.Statement.Schema.PrimaryFields) > 0 {
+			if len(onConflict.Columns) > 0 {
+				columnsMap := map[string]bool{}
+				for _, column := range values.Columns {
+					columnsMap[column.Name] = true
+				}
+
+				for _, conflictColumn := range onConflict.Columns {
+					if _, ok := columnsMap[conflictColumn.Name]; !ok {
+						hasConflict = false
+						break
+					}
+				}
+			} else if len(db.Statement.Schema.PrimaryFields) > 0 {
 				columnsMap := map[string]bool{}
 				for _, column := range values.Columns {
 					columnsMap[column.Name] = true
@@ -37,6 +50,7 @@ func Create(db *gorm.DB) {
 				for _, field := range db.Statement.Schema.PrimaryFields {
 					if _, ok := columnsMap[field.DBName]; !ok {
 						hasConflict = false
+						break
 					}
 				}
 			} else {
@@ -165,17 +179,109 @@ func MergeCreate(db *gorm.DB, onConflict clause.OnConflict, values clause.Values
 	db.Statement.WriteString(") ON ")
 
 	var where clause.Where
-	for _, field := range db.Statement.Schema.PrimaryFields {
-		where.Exprs = append(where.Exprs, clause.Eq{
-			Column: clause.Column{Table: db.Statement.Table, Name: field.DBName},
-			Value:  clause.Column{Table: "excluded", Name: field.DBName},
-		})
+	if len(onConflict.Columns) > 0 {
+		for _, conflictColumn := range onConflict.Columns {
+			where.Exprs = append(where.Exprs, clause.Eq{
+				Column: clause.Column{Table: db.Statement.Table, Name: conflictColumn.Name},
+				Value:  clause.Column{Table: "excluded", Name: conflictColumn.Name},
+			})
+		}
+	} else if len(db.Statement.Schema.PrimaryFields) > 0 {
+		for _, field := range db.Statement.Schema.PrimaryFields {
+			where.Exprs = append(where.Exprs, clause.Eq{
+				Column: clause.Column{Table: db.Statement.Table, Name: field.DBName},
+				Value:  clause.Column{Table: "excluded", Name: field.DBName},
+			})
+		}
 	}
 	where.Build(db.Statement)
 
-	if len(onConflict.DoUpdates) > 0 {
-		db.Statement.WriteString(" WHEN MATCHED THEN UPDATE SET ")
-		onConflict.DoUpdates.Build(db.Statement)
+	if !onConflict.DoNothing && (len(onConflict.DoUpdates) > 0 || onConflict.UpdateAll) {
+		if onConflict.UpdateAll {
+			conflictColumnMap := make(map[string]bool)
+			for _, conflictColumn := range onConflict.Columns {
+				conflictColumnMap[conflictColumn.Name] = true
+			}
+
+			// Get select and omit columns with requireUpdate=true to respect field.Updatable
+			selectColumns, restricted := db.Statement.SelectAndOmitColumns(true, true)
+			curTime := db.Statement.DB.NowFunc()
+
+			// Collect columns to update and check if there are any
+			type updateColumn struct {
+				name           string
+				useCurrentTime bool
+				autoUpdateTime schema.TimeType
+			}
+			var updateColumns []updateColumn
+
+			for _, column := range values.Columns {
+				if conflictColumnMap[column.Name] {
+					continue
+				}
+
+				// Check if the field should be updated based on SelectAndOmitColumns result
+				if v, ok := selectColumns[column.Name]; (ok && !v) || (restricted && !ok) {
+					continue
+				}
+
+				// Get the field to check additional properties
+				if field := db.Statement.Schema.LookUpField(column.Name); field != nil {
+					// Skip primary keys, autoCreateTime fields
+					if field.PrimaryKey || field.AutoCreateTime > 0 {
+						continue
+					}
+
+					// Handle AutoUpdateTime fields with current time
+					if field.AutoUpdateTime > 0 {
+						updateColumns = append(updateColumns, updateColumn{
+							name:           column.Name,
+							useCurrentTime: true,
+							autoUpdateTime: field.AutoUpdateTime,
+						})
+						continue
+					}
+				}
+
+				updateColumns = append(updateColumns, updateColumn{
+					name:           column.Name,
+					useCurrentTime: false,
+				})
+			}
+
+			// Only generate WHEN MATCHED clause if there are columns to update
+			if len(updateColumns) > 0 {
+				db.Statement.WriteString(" WHEN MATCHED THEN UPDATE SET ")
+				for i, col := range updateColumns {
+					if i > 0 {
+						db.Statement.WriteString(", ")
+					}
+					db.Statement.WriteQuoted(col.name)
+					db.Statement.WriteString(" = ")
+					if col.useCurrentTime {
+						// Use current time for AutoUpdateTime fields
+						var timeValue interface{}
+						switch col.autoUpdateTime {
+						case schema.UnixNanosecond:
+							timeValue = curTime.UnixNano()
+						case schema.UnixMillisecond:
+							timeValue = curTime.UnixMilli()
+						case schema.UnixSecond:
+							timeValue = curTime.Unix()
+						default:
+							timeValue = curTime
+						}
+						db.Statement.AddVar(db.Statement, timeValue)
+					} else {
+						db.Statement.WriteString("excluded.")
+						db.Statement.WriteQuoted(col.name)
+					}
+				}
+			}
+		} else {
+			db.Statement.WriteString(" WHEN MATCHED THEN UPDATE SET ")
+			onConflict.DoUpdates.Build(db.Statement)
+		}
 	}
 
 	db.Statement.WriteString(" WHEN NOT MATCHED THEN INSERT (")
