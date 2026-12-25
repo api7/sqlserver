@@ -119,6 +119,45 @@ func TestCreateIndex(t *testing.T) {
 	}
 }
 
+type testTableIndexLength struct {
+	Host string `gorm:"size:256;uniqueIndex:idx_host_port,length:100,sort:desc"`
+	Port int    `gorm:"uniqueIndex:idx_host_port"`
+}
+
+// The length option asks for a prefix index, which SQL Server does not have.
+func TestIndexLengthIsIgnored(t *testing.T) {
+	db, err := gorm.Open(sqlserver.Open(sqlserverDSN))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := db.Migrator()
+	table := &testTableIndexLength{}
+	t.Cleanup(func() { _ = m.DropTable(table) })
+
+	if err := m.CreateTable(table); err != nil {
+		t.Fatalf("couldn't create the index with the table: %v", err)
+	}
+	if err := m.DropIndex(table, "idx_host_port"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateIndex(table, "idx_host_port"); err != nil {
+		t.Fatalf("couldn't create the index on its own: %v", err)
+	}
+	indexes, err := m.GetIndexes(table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range indexes {
+		if index.Name() == "idx_host_port" {
+			if got, want := index.Columns(), []string{"host", "port"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("got columns %v, want %v", got, want)
+			}
+			return
+		}
+	}
+	t.Fatal("the index does not exist")
+}
+
 type TestTableDefaultValue struct {
 	ID        string     `gorm:"column:id;primaryKey"`
 	Name      string     `gorm:"column:name"`
