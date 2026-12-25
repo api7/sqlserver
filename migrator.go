@@ -460,6 +460,17 @@ func (m Migrator) CreateView(name string, option gorm.ViewOption) error {
 	return m.DB.Exec(m.Explain(sql.String(), m.DB.Statement.Vars...)).Error
 }
 
+// BuildIndexOptions ignores the length option: SQL Server has no prefix indexes, and a column
+// followed by a length in an index definition is a syntax error.
+func (m Migrator) BuildIndexOptions(opts []schema.IndexOption, stmt *gorm.Statement) []interface{} {
+	withoutLength := make([]schema.IndexOption, len(opts))
+	for i, opt := range opts {
+		opt.Length = 0
+		withoutLength[i] = opt
+	}
+	return m.Migrator.BuildIndexOptions(withoutLength, stmt)
+}
+
 func (m Migrator) CreateIndex(value interface{}, name string) error {
 	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
 		var idx *schema.Index
